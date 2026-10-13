@@ -30,6 +30,10 @@ var templateFuncs = template.FuncMap{
 		}
 		return "asc"
 	},
+	// improveArgs builds the data for the "improve-button" template.
+	"improveArgs": func(cardID int64, from string) map[string]any {
+		return map[string]any{"CardID": cardID, "From": from}
+	},
 	// sortArrow renders the active-sort indicator for a column header.
 	"sortArrow": func(key, curSort, curDir string) string {
 		if key != curSort {
@@ -47,7 +51,7 @@ func NewRenderer() (*Renderer, error) {
 	r := &Renderer{templates: make(map[string]*template.Template)}
 	for _, p := range pages {
 		tmpl, err := template.New(p).Funcs(templateFuncs).ParseFS(
-			templateFS, "templates/layout.html", "templates/"+p+".html")
+			templateFS, "templates/layout.html", "templates/improve.html", "templates/"+p+".html")
 		if err != nil {
 			return nil, fmt.Errorf("parse template %s: %w", p, err)
 		}

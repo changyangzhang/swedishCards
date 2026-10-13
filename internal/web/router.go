@@ -43,6 +43,8 @@ func (s *Server) Router() http.Handler {
 		r.Get("/cards/{id}/edit", s.handleCardEditGet)
 		r.Post("/cards/{id}/edit", s.handleCardEditPost)
 		r.Post("/cards/{id}/delete", s.handleCardDelete)
+		r.Post("/cards/{id}/improve", s.handleImprove)
+		r.Post("/cards/{id}/improve/accept", s.handleImproveAccept)
 		r.Post("/cards/bulk-delete", s.handleCardsBulkDelete)
 
 		r.Post("/entries/{id}/typo-accept", s.handleTypoAccept)

@@ -773,3 +773,49 @@ table.cards .col-check input[type="checkbox"] {
     .chart { max-height: 180px; }
     .chart-label, .chart-value { font-size: 8px; }
 }
+
+/* ---- Card improver (✨ Improve) ---- */
+.busy-on { display: none; }
+.htmx-request .busy-on, .htmx-request.busy-on { display: inline-flex; align-items: center; gap: 0.35rem; }
+.htmx-request .busy-idle { display: none; }
+.htmx-request button, button.htmx-request { pointer-events: none; opacity: 0.75; }
+
+.improve-actions { margin-top: 1.5rem; }
+.review-card-actions { gap: 0.5rem; flex-wrap: wrap; }
+.ribbon-improve { margin-left: auto; }
+.ribbon-improve .improve-btn { background: transparent; }
+
+.improve-panel {
+    margin-top: 1rem;
+    padding: 0.9rem 1rem;
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--gold);
+    border-radius: 8px;
+    background: var(--card-bg);
+    text-align: left;
+}
+.improve-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem; }
+.improve-dismiss {
+    background: transparent; border: 0; color: var(--muted);
+    font-size: 1rem; cursor: pointer; padding: 0.25rem 0.5rem;
+}
+.improve-dismiss:hover { color: var(--fg); }
+.improve-summary { margin: 0 0 0.75rem; }
+.improve-form { display: flex; flex-direction: column; gap: 0.75rem; }
+.improve-field {
+    border: 0; margin: 0; padding: 0;
+    display: flex; flex-direction: column; gap: 0.35rem;
+}
+.improve-field input[type=text], .improve-field textarea {
+    width: 100%; padding: 0.45rem 0.6rem; font: inherit;
+    color: var(--fg); background: var(--bg);
+    border: 1px solid var(--border); border-radius: 6px;
+}
+.improve-check { font-weight: 600; display: flex; align-items: center; gap: 0.4rem; }
+.improve-current { color: var(--muted); font-size: 0.9rem; }
+.improve-target { color: var(--muted); font-size: 0.85rem; display: flex; align-items: center; gap: 0.5rem; }
+.improve-target input[type=text] { width: auto; flex: 1; max-width: 14rem; }
+.improve-form button[type=submit] { align-self: flex-start; }
+.improve-dupes { margin-top: 0.75rem; font-size: 0.9rem; display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
+.improve-dupe { padding: 0.1rem 0.5rem; border: 1px solid var(--border); border-radius: 999px; }
+.review-notice { text-align: center; color: var(--muted); margin: 0.5rem 0 0; }

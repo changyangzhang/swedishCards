@@ -14,6 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"swedishCards/internal/model"
+	"swedishCards/internal/parser"
 )
 
 //go:embed schema.sql
@@ -273,26 +274,79 @@ type EntryRow struct {
 	SwedishRaw         string
 	English            string  // empty when NULL
 	SuggestedClozeWord *string // nil when NULL
+	GrammarNote        *string // nil when NULL
+	TypoCorrection     *string // nil when NULL
 }
 
-const entryRowCols = `id, note_id, kind, swedish, swedish_raw, english, suggested_cloze_word`
+const entryRowCols = `id, note_id, kind, swedish, swedish_raw, english, suggested_cloze_word, grammar_note, typo_correction`
 
-func scanEntryRow(rows *sql.Rows) (EntryRow, error) {
+func scanEntryRow(row interface{ Scan(...any) error }) (EntryRow, error) {
 	var e EntryRow
 	var kindStr string
-	var english, cloze sql.NullString
-	if err := rows.Scan(&e.ID, &e.NoteID, &kindStr, &e.Swedish, &e.SwedishRaw, &english, &cloze); err != nil {
+	var english, cloze, grammar, typo sql.NullString
+	if err := row.Scan(&e.ID, &e.NoteID, &kindStr, &e.Swedish, &e.SwedishRaw, &english, &cloze, &grammar, &typo); err != nil {
 		return EntryRow{}, err
 	}
 	e.Kind = model.Kind(kindStr)
 	if english.Valid {
 		e.English = english.String
 	}
-	if cloze.Valid {
-		v := cloze.String
-		e.SuggestedClozeWord = &v
-	}
+	e.SuggestedClozeWord = strPtr(cloze)
+	e.GrammarNote = strPtr(grammar)
+	e.TypoCorrection = strPtr(typo)
 	return e, nil
+}
+
+func strPtr(ns sql.NullString) *string {
+	if !ns.Valid {
+		return nil
+	}
+	v := ns.String
+	return &v
+}
+
+// GetEntryByID returns one entry, or nil if it doesn't exist.
+func (s *Store) GetEntryByID(ctx context.Context, id int64) (*EntryRow, error) {
+	e, err := scanEntryRow(s.db.QueryRowContext(ctx, `SELECT `+entryRowCols+` FROM entries WHERE id = ?`, id))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &e, nil
+}
+
+// SearchEntries finds card-bearing entries (not example sentences) whose
+// Swedish (canonical, already lowercased — SQLite lower() is ASCII-only) or
+// English contains q, case-insensitively. Used by the card
+// improver agent to spot duplicates and related words.
+func (s *Store) SearchEntries(ctx context.Context, q string, excludeID int64, limit int) ([]EntryRow, error) {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return nil, nil
+	}
+	esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.ToLower(q))
+	like := "%" + esc + "%"
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+entryRowCols+` FROM entries
+		WHERE kind != 'example_sentence' AND id != ?
+		  AND (swedish LIKE ? ESCAPE '\' OR lower(COALESCE(english, '')) LIKE ? ESCAPE '\')
+		ORDER BY length(swedish_raw) ASC
+		LIMIT ?`, excludeID, like, like, limit)
+	if err != nil {
+		return nil, fmt.Errorf("search entries: %w", err)
+	}
+	defer rows.Close()
+	var out []EntryRow
+	for rows.Next() {
+		e, err := scanEntryRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }
 
 // ListAllEntries returns every entry currently stored. Used by the startup
@@ -374,7 +428,23 @@ func (s *Store) UpdateEntryEnrichment(ctx context.Context, u EnrichEntryUpdate) 
 	return nil
 }
 
-// InsertExampleSentence creates a Gemini-generated example sentence as a new
+// UpdateEntryContent sets english and/or grammar_note on an entry, leaving
+// any nil argument (and every other column) untouched. Used for user-applied
+// edits, so enriched_at is not stamped.
+func (s *Store) UpdateEntryContent(ctx context.Context, entryID int64, english, grammarNote *string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE entries
+		   SET english = COALESCE(?, english),
+		       grammar_note = COALESCE(?, grammar_note)
+		 WHERE id = ?`,
+		nullStr(english), nullStr(grammarNote), entryID)
+	if err != nil {
+		return fmt.Errorf("update entry content: %w", err)
+	}
+	return nil
+}
+
+// InsertExampleSentence creates an LLM-generated example sentence as a new
 // `example_sentence` entry linked back to the source word entry. Idempotent.
 func (s *Store) InsertExampleSentence(
 	ctx context.Context,
@@ -382,7 +452,7 @@ func (s *Store) InsertExampleSentence(
 	swedish, english, targetWord string,
 	enrichedAt time.Time,
 ) (int64, bool, error) {
-	swedishCanon := strings.TrimRight(strings.ToLower(strings.TrimSpace(swedish)), ".!?")
+	swedishCanon := parser.Canonical(swedish, model.KindExampleSentence)
 	h := exampleEntryHash(model.KindExampleSentence, swedishCanon, sourceEntryID)
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO entries (note_id, source_entry_id, kind, swedish, swedish_raw, english, suggested_cloze_word, hash, enriched_at)
@@ -596,16 +666,9 @@ func (s *Store) AcceptTypoCorrection(ctx context.Context, entryID int64) (kind m
 	if oldEnglish.Valid {
 		english = oldEnglish.String
 	}
-	if cloze.Valid {
-		v := cloze.String
-		clozeHint = &v
-	}
+	clozeHint = strPtr(cloze)
 
-	// Re-canonicalize the same way the parser does.
-	canon := strings.TrimRight(strings.ToLower(strings.TrimSpace(swedishRaw)), ".!?")
-	if kind == model.KindVerb && strings.HasPrefix(canon, "att ") {
-		canon = strings.TrimSpace(canon[4:])
-	}
+	canon := parser.Canonical(swedishRaw, kind)
 	newHash := entryHash(kind, canon, english)
 
 	if _, err = tx.ExecContext(ctx,
@@ -772,29 +835,17 @@ func (s *Store) ListExampleSentencesForEntry(ctx context.Context, sourceEntryID 
 	return out, rows.Err()
 }
 
-// GetEntryByID returns the entry that owns this card, including the Gemini-
+// GetEntryByCardID returns the entry that owns this card, including the LLM-
 // enriched fields the review layer needs to pick a presentation mode.
 func (s *Store) GetEntryByCardID(ctx context.Context, cardID int64) (*EntryRow, error) {
-	row := s.db.QueryRowContext(ctx, `
+	e, err := scanEntryRow(s.db.QueryRowContext(ctx, `
 		SELECT `+entryRowCols+` FROM entries
-		WHERE id = (SELECT entry_id FROM cards WHERE id = ?)`, cardID)
-
-	var e EntryRow
-	var kindStr string
-	var english, cloze sql.NullString
-	if err := row.Scan(&e.ID, &e.NoteID, &kindStr, &e.Swedish, &e.SwedishRaw, &english, &cloze); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
+		WHERE id = (SELECT entry_id FROM cards WHERE id = ?)`, cardID))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
 		return nil, err
-	}
-	e.Kind = model.Kind(kindStr)
-	if english.Valid {
-		e.English = english.String
-	}
-	if cloze.Valid {
-		v := cloze.String
-		e.SuggestedClozeWord = &v
 	}
 	return &e, nil
 }
@@ -814,10 +865,10 @@ func (s *Store) FixLegacyClozeFronts(ctx context.Context) (int, error) {
 	}
 	defer rows.Close()
 	type row struct {
-		id           int64
-		cardType     string
-		back         string
-		newFront     string
+		id       int64
+		cardType string
+		back     string
+		newFront string
 	}
 	var fixes []row
 	for rows.Next() {
@@ -989,12 +1040,12 @@ func (s *Store) UpdateCard(ctx context.Context, id int64, front, back string, cl
 
 // QueueDiagnostic explains why NextCardForReview returned no card.
 type QueueDiagnostic struct {
-	NewWaiting     int        // cards never reviewed
-	DueWaiting     int        // cards reviewed before, due now
-	ReviewsToday   int        // total reviews today (new + due)
-	NewIntroduced  int        // of ReviewsToday, those where prev_interval=0
-	NextDueAt      *time.Time // earliest future-due card, if any
-	NextDueFront   string
+	NewWaiting    int        // cards never reviewed
+	DueWaiting    int        // cards reviewed before, due now
+	ReviewsToday  int        // total reviews today (new + due)
+	NewIntroduced int        // of ReviewsToday, those where prev_interval=0
+	NextDueAt     *time.Time // earliest future-due card, if any
+	NextDueFront  string
 }
 
 // DiagnoseEmptyQueue returns context for the /review empty state.

@@ -1,0 +1,74 @@
+{{/* Card improver panel, shared by the card edit page and the review page.
+     Rendered into the #improve-slot-FROM div by POST /cards/ID/improve. */}}
+{{define "improve-panel"}}
+<section class="improve-panel">
+    <header class="improve-head">
+        <strong>✨ AI suggestions</strong>
+        <button type="button" class="improve-dismiss" aria-label="Dismiss"
+                onclick="this.closest('.improve-panel').remove()">✕</button>
+    </header>
+
+    {{if .Saved}}
+    <p class="improve-summary">✓ Saved. The card is updated; its review schedule is unchanged.</p>
+    {{else}}
+    {{if .Error}}<p class="hint warning">{{.Error}}</p>{{end}}
+    {{with .S}}{{if .Summary}}<p class="improve-summary">{{.Summary}}</p>{{end}}{{end}}
+
+    {{if and .S .S.HasChanges}}
+    <form class="improve-form" hx-post="/cards/{{.CardID}}/improve/accept"
+          hx-target="closest .improve-panel" hx-swap="outerHTML">
+        <input type="hidden" name="from" value="{{.From}}">
+
+        {{with .S.English}}
+        <fieldset class="improve-field">
+            <label class="improve-check"><input type="checkbox" name="accept_english" checked> Translation</label>
+            {{if $.CurrentEnglish}}<div class="improve-current">now: {{$.CurrentEnglish}}</div>{{end}}
+            <input type="text" name="english" value="{{.}}">
+        </fieldset>
+        {{end}}
+
+        {{with .S.GrammarNote}}
+        <fieldset class="improve-field">
+            <label class="improve-check"><input type="checkbox" name="accept_grammar" checked> Grammar note</label>
+            {{if $.CurrentGrammarNote}}<div class="improve-current">now: {{$.CurrentGrammarNote}}</div>{{end}}
+            <textarea name="grammar_note" rows="2">{{.}}</textarea>
+        </fieldset>
+        {{end}}
+
+        {{with .S.Example}}
+        <fieldset class="improve-field">
+            <label class="improve-check"><input type="checkbox" name="accept_example" checked> New example sentence</label>
+            <input type="text" name="example_swedish" value="{{.Swedish}}" aria-label="Swedish sentence">
+            <input type="text" name="example_english" value="{{.English}}" aria-label="English translation">
+            <label class="improve-target">blanked word <input type="text" name="example_target" value="{{.TargetWord}}"></label>
+        </fieldset>
+        {{end}}
+
+        <button type="submit" class="btn primary btn-sm">
+            <span class="busy-idle">Apply selected</span>
+            <span class="busy-on"><span class="spinner"></span> Saving…</span>
+        </button>
+    </form>
+    {{else if and .S (not .Error)}}
+    <p class="muted">No changes suggested.</p>
+    {{end}}
+
+    {{with .S}}{{if .Duplicates}}
+    <div class="improve-dupes">
+        <span class="muted">Possible duplicates in your deck:</span>
+        {{range .Duplicates}}<span class="improve-dupe">{{.Swedish}}</span>{{end}}
+    </div>
+    {{end}}{{end}}
+    {{end}}
+</section>
+{{end}}
+
+{{/* The ✨ button; call with (improveArgs CARD_ID "edit"|"review"|"last"). */}}
+{{define "improve-button"}}
+<button type="button" class="btn btn-sm improve-btn"
+        hx-post="/cards/{{.CardID}}/improve?from={{.From}}"
+        hx-target="#improve-slot-{{.From}}" hx-swap="innerHTML">
+    <span class="busy-idle">✨ Improve{{if eq .From "edit"}} with AI{{end}}</span>
+    <span class="busy-on"><span class="spinner"></span> Thinking…</span>
+</button>
+{{end}}

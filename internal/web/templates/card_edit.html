@@ -32,6 +32,11 @@
     </div>
 </form>
 
+{{if .AIEnabled}}
+<div class="improve-actions">{{template "improve-button" (improveArgs .Card.ID "edit")}}</div>
+<div id="improve-slot-edit"></div>
+{{end}}
+
 <form method="post" action="/cards/{{.Card.ID}}/delete" style="margin-top: 2rem;"
       onsubmit="return confirm('Delete this card and its entry? This also removes any AI-generated example sentences for it.');">
     <button type="submit" class="btn btn-danger">Delete card</button>

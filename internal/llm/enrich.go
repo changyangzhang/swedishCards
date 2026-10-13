@@ -1,260 +1,238 @@
 package llm
 
 import (
+	"cmp"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 
+	"swedishCards/internal/agent"
 	"swedishCards/internal/model"
 )
 
-// Shared generation settings. reasoning_effort "low" suits schema-constrained
-// extraction (fast + cheap); the token caps are sized so long imports don't
-// truncate mid-JSON (large pastes are also chunked — see splitForImport).
+// Enricher fan-out: items are sent in batches of enrichBatchSize with at most
+// parallelCalls in flight.
 const (
-	reasoningEffort = "low"
-	maxParseTokens  = 32768
-	maxEnrichTokens = 16384
+	enrichBatchSize = 12
+	parallelCalls   = 4
 )
 
-// EnrichedEntry is one row in the Gemini response's "entries" array.
+// --- public result types (shape used by the web handlers) ---
+
+// EnrichedEntry is one row in Result.Entries.
 type EnrichedEntry struct {
-	SourceIndex        int     `json:"source_index"`
-	English            string  `json:"english"`
-	KindCorrection     string  `json:"kind_correction"`
-	SuggestedClozeWord *string `json:"suggested_cloze_word"`
-	GrammarNote        *string `json:"grammar_note"`
-	TypoCorrection     *string `json:"typo_correction"`
+	SourceIndex        int
+	English            string
+	SuggestedClozeWord *string
+	GrammarNote        *string
+	TypoCorrection     *string
 }
 
-// ExampleSentence is one row in the "example_sentences" array.
+// ExampleSentence is one row in Result.ExampleSentences.
 type ExampleSentence struct {
-	SourceIndex int    `json:"source_index"`
-	Swedish     string `json:"swedish"`
-	English     string `json:"english"`
-	TargetWord  string `json:"target_word"`
+	SourceIndex int
+	Swedish     string
+	English     string
+	TargetWord  string
 }
 
-// Result is the decoded Gemini response.
+// Result is what Enrich returns; entries are addressed by input index.
 type Result struct {
-	Entries          []EnrichedEntry   `json:"entries"`
-	ExampleSentences []ExampleSentence `json:"example_sentences"`
+	Entries          []EnrichedEntry
+	ExampleSentences []ExampleSentence
 }
 
-// promptEntry is the JSON shape we send to Gemini.
-type promptEntry struct {
-	Index   int    `json:"index"`
-	Kind    string `json:"kind"`
-	Swedish string `json:"swedish"`
-	English string `json:"english,omitempty"`
+// --- enricher wire types ---
+
+type enrichInput struct {
+	Index        int      `json:"index"`
+	Kind         string   `json:"kind"` // word | phrase | verb | sentence
+	Swedish      string   `json:"swedish"`
+	NotesEnglish string   `json:"notes_english,omitempty"`
+	Context      string   `json:"context,omitempty"`
+	Problems     []string `json:"problems,omitempty"`
 }
 
-// Enrich sends entries to Gemini and returns the structured result. Empty input
-// short-circuits without any API call.
+type enrichedItem struct {
+	Index          int      `json:"index"`
+	English        string   `json:"english"`
+	GrammarNote    *string  `json:"grammar_note"`
+	TypoCorrection *string  `json:"typo_correction"`
+	ClozeWord      *string  `json:"cloze_word"`
+	Example        *Example `json:"example"`
+}
+
+// Enrich fills in translation, grammar note, typo flag, cloze word and an
+// example sentence for entries the heuristic parser already found (used by
+// /admin/enrich-pending). Empty input short-circuits without any API call.
 func (c *Client) Enrich(ctx context.Context, entries []model.ParsedEntry) (*Result, error) {
 	if len(entries) == 0 {
 		return &Result{}, nil
 	}
-
-	payload := make([]promptEntry, len(entries))
+	inputs := make([]enrichInput, len(entries))
 	for i, e := range entries {
-		payload[i] = promptEntry{
-			Index:   i,
-			Kind:    string(e.Kind),
-			Swedish: e.SwedishRaw,
-			English: e.English,
+		inputs[i] = enrichInput{Index: i, Kind: PromptKind(e.Kind), Swedish: e.SwedishRaw, NotesEnglish: e.English}
+	}
+	items, err := c.enrichItems(ctx, inputs)
+	if err != nil {
+		return nil, err
+	}
+
+	res := &Result{}
+	for i, it := range items {
+		res.Entries = append(res.Entries, EnrichedEntry{
+			SourceIndex:        i,
+			English:            it.English,
+			SuggestedClozeWord: it.ClozeWord,
+			GrammarNote:        it.GrammarNote,
+			TypoCorrection:     it.TypoCorrection,
+		})
+		if it.Example != nil {
+			res.ExampleSentences = append(res.ExampleSentences, ExampleSentence{
+				SourceIndex: i,
+				Swedish:     it.Example.Swedish,
+				English:     it.Example.English,
+				TargetWord:  it.Example.TargetWord,
+			})
 		}
 	}
-	userJSON, err := json.Marshal(payload)
+	return res, nil
+}
+
+// enrichItems runs the enricher over inputs (whose Index must equal their
+// position), validates every answer in Go, and gives failing items one repair
+// round. The returned slice is aligned with inputs. Any first-round batch
+// failure fails the whole call; repair is best-effort.
+func (c *Client) enrichItems(ctx context.Context, inputs []enrichInput) ([]enrichedItem, error) {
+	got, err := c.enrichBatches(ctx, inputs)
 	if err != nil {
-		return nil, fmt.Errorf("marshal payload: %w", err)
+		return nil, err
 	}
 
-	content, finish, err := c.doChat(ctx, chatRequest{
-		Model:               c.model,
-		MaxCompletionTokens: maxEnrichTokens,
-		ReasoningEffort:     reasoningEffort,
-		ResponseFormat:      jsonSchemaFormat("enrich_result", responseSchema()),
-		Messages: []chatMessage{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: string(userJSON)},
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("openai enrich: %w", err)
-	}
-	if finish == "length" {
-		return nil, fmt.Errorf("response truncated (hit max_completion_tokens)")
-	}
-	if content == "" {
-		return nil, fmt.Errorf("empty response from openai")
+	out := make([]enrichedItem, len(inputs))
+	var retry []enrichInput
+	for i, in := range inputs {
+		it, ok := got[i]
+		if !ok {
+			in.Problems = []string{"this item was missing from your previous answer"}
+			retry = append(retry, in)
+			continue
+		}
+		sanitize(in, &it)
+		out[i] = it
+		if ps := problems(in, it); len(ps) > 0 {
+			slog.Info("enricher item failed validation", "swedish", in.Swedish, "problems", ps)
+			in.Problems = ps
+			retry = append(retry, in)
+		}
 	}
 
-	var result Result
-	if err := json.Unmarshal([]byte(content), &result); err != nil {
-		return nil, fmt.Errorf("decode response: %w (raw=%s)", err, truncate(content, 500))
-	}
-	return &result, nil
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
-}
-
-// ParsedAndEnrichedEntry is one row in ParseResult.Entries — Gemini has both
-// parsed it from raw notes AND filled in translation/grammar/typo data.
-type ParsedAndEnrichedEntry struct {
-	Swedish            string  `json:"swedish"`
-	Kind               string  `json:"kind"`
-	English            string  `json:"english"`
-	SuggestedClozeWord *string `json:"suggested_cloze_word"`
-	GrammarNote        *string `json:"grammar_note"`
-	TypoCorrection     *string `json:"typo_correction"`
-}
-
-// ParseExampleSentence references its parent by Swedish text rather than an
-// array index, since the input to ParseAndEnrich is raw text not an indexed
-// array.
-type ParseExampleSentence struct {
-	ParentSwedish string `json:"parent_swedish"`
-	Swedish       string `json:"swedish"`
-	English       string `json:"english"`
-	TargetWord    string `json:"target_word"`
-}
-
-// ParseResult is the decoded Gemini response for ParseAndEnrich.
-type ParseResult struct {
-	Entries          []ParsedAndEnrichedEntry `json:"entries"`
-	ExampleSentences []ParseExampleSentence   `json:"example_sentences"`
-}
-
-// ParseAndEnrich asks Gemini to BOTH parse free-form Swedish lesson notes AND
-// enrich them in a single call. Handles complex inputs that the heuristic
-// parser can't: section headers, tables, parenthetical context, bare Swedish
-// phrases without "=" separators. Retries on transient errors (503/429).
-func (c *Client) ParseAndEnrich(ctx context.Context, rawText string) (*ParseResult, error) {
-	if strings.TrimSpace(rawText) == "" {
-		return &ParseResult{}, nil
-	}
-	chunks := splitForImport(rawText, importChunkChars)
-	if len(chunks) == 1 {
-		return c.parseContent(ctx, textUserMessage(rawText))
-	}
-
-	// Large paste: parse each chunk in its own call and merge. Sequential so
-	// we stay within the per-minute request budget; parseContent already
-	// retries transient 429/5xx. If any chunk fails, the whole import fails
-	// (the caller rolls back the note) so the user gets a clean retry.
-	merged := &ParseResult{}
-	for i, chunk := range chunks {
-		res, err := c.parseContent(ctx, textUserMessage(chunk))
+	if len(retry) > 0 {
+		slog.Info("enricher repair round", "items", len(retry), "of", len(inputs))
+		fixed, err := c.enrichBatches(ctx, retry)
 		if err != nil {
-			return nil, fmt.Errorf("chunk %d/%d: %w", i+1, len(chunks), err)
+			slog.Warn("enricher repair failed; keeping first answers", "err", err)
 		}
-		merged.Entries = append(merged.Entries, res.Entries...)
-		merged.ExampleSentences = append(merged.ExampleSentences, res.ExampleSentences...)
-	}
-	return merged, nil
-}
-
-// importChunkChars is the target max size of each parse chunk for large text
-// imports. Sized well under the model's output budget so even a chunk that's
-// all short vocab lines can't overflow the JSON response.
-const importChunkChars = 4000
-
-// splitForImport breaks rawText into line-aligned chunks of at most maxChars.
-// Splitting only ever happens on newline boundaries so a vocab entry is never
-// cut in half. Returns a single chunk when the text already fits.
-func splitForImport(rawText string, maxChars int) []string {
-	if len(rawText) <= maxChars {
-		return []string{rawText}
-	}
-	var chunks []string
-	var b strings.Builder
-	for _, line := range strings.SplitAfter(rawText, "\n") {
-		// A single monster line longer than maxChars gets its own chunk rather
-		// than being split mid-content — the model handles it, and it keeps the
-		// entry intact.
-		if b.Len() > 0 && b.Len()+len(line) > maxChars {
-			chunks = append(chunks, b.String())
-			b.Reset()
+		for _, in := range retry {
+			it, ok := fixed[in.Index]
+			if ok {
+				sanitize(in, &it)
+				if len(problems(in, it)) == 0 {
+					out[in.Index] = it
+					continue
+				}
+			}
+			out[in.Index] = fallback(in, out[in.Index], it, ok)
 		}
-		b.WriteString(line)
 	}
-	if b.Len() > 0 {
-		chunks = append(chunks, b.String())
-	}
-	return chunks
+	return out, nil
 }
 
-// ParseAndEnrichFile extracts text from an uploaded image or PDF using Gemini's
-// multimodal input, then parses + enriches in the same call. Saves the
-// round-trip of a separate OCR step.
-//
-// Supported mime types: image/png, image/jpeg, image/webp, image/heic,
-// image/heif, application/pdf. For text/plain, callers should hand the bytes
-// to ParseAndEnrich(string(bytes)) instead — that's strictly cheaper.
-func (c *Client) ParseAndEnrichFile(ctx context.Context, data []byte, mimeType string) (*ParseResult, error) {
-	if len(data) == 0 {
-		return &ParseResult{}, nil
+// fallback merges the best parts of the first answer and the (still failing)
+// repaired answer: a valid example from either, and an English translation
+// preferring a valid one, then the learner's own, then whatever we have.
+func fallback(in enrichInput, first, repaired enrichedItem, haveRepair bool) enrichedItem {
+	best := first
+	if haveRepair {
+		best = repaired
+		if best.GrammarNote == nil {
+			best.GrammarNote = first.GrammarNote
+		}
 	}
-	dataURI := "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)
-	instruction := contentPart{
-		Type: "text",
-		Text: "These are the learner's Swedish lesson notes (image or PDF). Read the content carefully and extract Swedish vocabulary items per the system instructions.",
+	best.English = ""
+	for _, e := range []string{repaired.English, first.English, in.NotesEnglish} {
+		if !needsTranslation(in.Swedish, e) {
+			best.English = e
+			break
+		}
 	}
-	// PDFs go through the "file" content part; images through "image_url".
-	var media contentPart
-	if mimeType == "application/pdf" {
-		media = contentPart{Type: "file", File: &filePart{Filename: "notes.pdf", FileData: dataURI}}
-	} else {
-		media = contentPart{Type: "image_url", ImageURL: &imageURL{URL: dataURI}}
+	if best.English == "" {
+		// Nothing passes the guard: the learner's own note beats a model answer.
+		best.English = cmp.Or(strings.TrimSpace(in.NotesEnglish), first.English, repaired.English)
 	}
-	return c.parseContent(ctx, []chatMessage{
-		{Role: "user", Content: []contentPart{instruction, media}},
-	})
+
+	best.Example = nil // sanitize already cleared examples on sentence kinds
+	for _, ex := range []*Example{repaired.Example, first.Example} {
+		if ex != nil && len(ExampleProblems(in.Swedish, ex)) == 0 {
+			best.Example = ex
+			break
+		}
+	}
+	return best
 }
 
-// textUserMessage wraps plain text as a single user message.
-func textUserMessage(text string) []chatMessage {
-	return []chatMessage{{Role: "user", Content: text}}
+// PromptKind maps a stored entry kind to the four kinds the agents know:
+// every sentence-like kind is presented as "sentence".
+func PromptKind(k model.Kind) string {
+	switch k {
+	case model.KindSentenceUntranslated, model.KindExampleSentence:
+		return string(model.KindSentence)
+	}
+	return string(k)
 }
 
-// parseContent runs the parse-and-enrich call against arbitrary user messages
-// (text-only or multimodal). Shared by ParseAndEnrich and ParseAndEnrichFile.
-func (c *Client) parseContent(ctx context.Context, userMessages []chatMessage) (*ParseResult, error) {
-	messages := append([]chatMessage{{Role: "system", Content: parseSystemPrompt}}, userMessages...)
-
-	content, finish, err := c.doChat(ctx, chatRequest{
-		Model:               c.model,
-		MaxCompletionTokens: maxParseTokens,
-		ReasoningEffort:     reasoningEffort,
-		ResponseFormat:      jsonSchemaFormat("parse_result", parseResponseSchema()),
-		Messages:            messages,
+// enrichBatches sends inputs to the enricher in parallel batches and returns
+// answers keyed by index. Answers for indices not in the batch are ignored.
+func (c *Client) enrichBatches(ctx context.Context, inputs []enrichInput) (map[int]enrichedItem, error) {
+	var batches [][]enrichInput
+	for start := 0; start < len(inputs); start += enrichBatchSize {
+		batches = append(batches, inputs[start:min(start+enrichBatchSize, len(inputs))])
+	}
+	results, err := agent.Map(ctx, parallelCalls, batches, func(ctx context.Context, batch []enrichInput) ([]enrichedItem, error) {
+		payload, err := json.Marshal(map[string]any{"items": batch})
+		if err != nil {
+			return nil, err
+		}
+		out, err := agent.RunJSON[struct {
+			Items []enrichedItem `json:"items"`
+		}](ctx, c.run, enricherAgent, agent.UserText(string(payload)))
+		if err != nil {
+			return nil, err
+		}
+		want := make(map[int]bool, len(batch))
+		for _, in := range batch {
+			want[in.Index] = true
+		}
+		kept := out.Items[:0]
+		for _, it := range out.Items {
+			if want[it.Index] {
+				kept = append(kept, it)
+			}
+		}
+		return kept, nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("openai parse: %w", err)
+		return nil, fmt.Errorf("enrich: %w", err)
 	}
-	if finish == "length" {
-		return nil, fmt.Errorf("response truncated (hit max_completion_tokens) — split this note into smaller chunks and import again")
+	got := make(map[int]enrichedItem, len(inputs))
+	for _, batch := range results {
+		for _, it := range batch {
+			if _, dup := got[it.Index]; !dup {
+				got[it.Index] = it
+			}
+		}
 	}
-	if content == "" {
-		return nil, fmt.Errorf("empty response from openai parse")
-	}
-
-	var result ParseResult
-	if err := json.Unmarshal([]byte(content), &result); err != nil {
-		return nil, fmt.Errorf("decode parse response: %w (raw=%s)", err, truncate(content, 500))
-	}
-
-	// The combined prompt occasionally leaves an english field blank or fills
-	// it with Swedish. Repair those with a dedicated translation call so cards
-	// always get a real English translation / cloze hint.
-	c.repairTranslations(ctx, &result)
-	return &result, nil
+	return got, nil
 }

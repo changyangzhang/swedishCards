@@ -10,7 +10,7 @@ multi-tenancy.
 ## How it works
 
 ```
-  notes / photo ──▶  GPT-5 parse + enrich  ──▶  cards  ──▶  daily review
+  notes / photo ──▶  AI agents: extract → enrich  ──▶  cards  ──▶  daily review
    (/import)          (translate, examples,        (SQLite)     (/review)
                        cloze hints, typos)                     SM-2 schedule
 ```
@@ -23,30 +23,46 @@ those two loops.
 
 On `/import` you can either **paste text** or **upload a file** (image,
 PDF, or `.txt`/`.md`, up to 8 MB). A photo of handwritten or printed notes
-works directly — GPT-5 does OCR, parsing, and enrichment in one call, so
-there's no local OCR step. A spinner shows during the 10–30 s round-trip.
+works directly — the model reads the image/PDF itself, so there's no local
+OCR step. A spinner shows during the 15–30 s round-trip.
 
-When `OPENAI_API_KEY` is set, GPT-5 mini handles parsing **and** enrichment
-together, calibrated for a B1/B2 learner — it skips elementary words and
-focuses on:
+When `OPENAI_API_KEY` is set, import runs as a small pipeline of AI agents
+(GPT-5 mini), orchestrated in Go:
+
+```
+  notes ─▶ Extractor ─▶ dedupe/filter (Go) ─▶ Enricher ─▶ validate (Go) ─▶ cards
+          (what to drill)                   (translate,   └─ failures ─▶ Enricher
+                                             examples…)       repair round (once)
+```
+
+The **Extractor** decides what is worth drilling, calibrated for a B1/B2
+learner — it skips elementary words, mines long sentences for the phrases
+inside them, and focuses on:
 
 - Idiomatic phrases and collocations (`ta tag i`, `ge sig av`)
 - Less-common vocabulary (`frånkopplad`, `utmattad`)
 - Full conversational sentences (`Hur är läget?`)
 - Particle verbs and grammar-rich infinitives
 
-For each entry it also fills in an English translation, an example sentence
-(used later for cloze prompts), a smart cloze-target word, a one-line grammar
-note, and a typo flag when the source looks misspelled.
+The **Enricher** then fills in, per entry, an English translation, an example
+sentence (used later for cloze prompts), a smart cloze-target word, a one-line
+grammar note, and a typo flag when the source looks misspelled.
+
+Every answer is **checked in Go** — English that is missing or actually
+Swedish, an example that doesn't contain its target word, over-long
+"sentence" cards — and only the failing items go back to the Enricher with a
+list of problems to fix. Anything still broken falls back safely (your own
+translation from the notes; a bad example is dropped).
 
 **Robustness for big imports:**
 - Large text pastes are **auto-split** into ~4 KB line-aligned chunks (never
-  mid-entry), parsed sequentially, and merged — so a long note can't overflow
-  the model's JSON response.
-- Low `reasoning_effort` is used: for schema-constrained extraction it keeps
-  latency and cost down without hurting quality.
-- Retries transient 429/5xx with backoff. If parsing fails outright, the note
-  is rolled back so you get a clean retry.
+  mid-entry), extracted **in parallel**, then merged and deduped — so a long
+  note can't overflow the model's JSON response.
+- Enrichment runs in parallel batches of 12. Low `reasoning_effort` keeps
+  latency and cost down for schema-constrained work.
+- The OpenAI SDK retries transient 429/5xx with backoff. If an import fails
+  outright, the note is rolled back so you get a clean retry.
+- Each agent run logs one `agent run` line (turns, tokens, duration).
 
 Each entry becomes **exactly one card**, and imports are hash-deduped —
 re-pasting the same notes or re-uploading the same file is a no-op.
@@ -127,6 +143,13 @@ unlocks autoplay). Cloze placeholders are read as a pause, not "underscore".
 - `/cards` — paginated list; per-row ✎ edit and 🗑 delete, plus bulk-select
   and "Delete N selected". Deleting a card removes its underlying entry so a
   later backfill won't recreate it.
+- **✨ Improve with AI.** On a card's edit page — and on `/review`, both for
+  the current question and for the card you just answered (result ribbon) —
+  the **Card improver** agent proposes a better translation, a grammar note,
+  and a fresh example sentence. It uses tools to search your deck (for
+  duplicates and consistent translations) and to validate its example before
+  proposing it. You tick what to apply; nothing is saved otherwise, and
+  improving a card never changes its review schedule.
 - **Typo suggestions.** AI-flagged corrections appear at the top of `/cards`
   with one-click **Accept** (rewrites the entry, regenerates cards) or
   **Dismiss**.
@@ -141,9 +164,11 @@ unlocks autoplay). Cloze placeholders are read as a pause, not "underscore".
 - **Storage:** SQLite via `modernc.org/sqlite` (pure Go, no CGO) — one file.
 - **Frontend:** server-rendered HTML + [HTMX](https://htmx.org) partial swaps.
   Hand-rolled CSS, vanilla JS for keyboard shortcuts and TTS. No framework.
-- **AI:** OpenAI Chat Completions (GPT-5 mini) with strict `json_schema`
-  structured output + multimodal image/PDF input. Called over plain `net/http`
-  — no SDK dependency.
+- **AI:** OpenAI Responses API (GPT-5 mini) via the official
+  [`openai-go`](https://github.com/openai/openai-go) SDK — strict `json_schema`
+  structured output, function tools, multimodal image/PDF input. A small
+  in-house agent runner (`internal/agent`) drives the tool-call loop; the
+  workflows themselves are plain Go.
 - **Deploy:** Docker (distroless, ~8 MB image) → Fly.io via `fly.toml`.
 
 ## Quick start (local)
@@ -201,7 +226,8 @@ your OpenAI credit.
 ├── internal/
 │   ├── cards/                 # entry → card (1:1)
 │   ├── config/                # env-var loading
-│   ├── llm/                   # OpenAI client, prompts, chunking, schema
+│   ├── agent/                 # generic agent runner on the Responses API
+│   ├── llm/                   # AI workflows: import, enrich, card improver
 │   ├── model/                 # Kind / CardType enums + shared types
 │   ├── parser/                # heuristic parser + Swedish stop-words
 │   ├── srs/                   # SM-2 math + tests
@@ -221,8 +247,12 @@ your OpenAI credit.
 ## Privacy
 
 - Notes, cards, and review history live in **one local SQLite file**.
-- OpenAI is called only at import time. Nothing leaves the machine for
-  review, scheduling, or stats.
+- OpenAI is called only at import time and when you press **✨ Improve**
+  (which sends that card plus matching deck entries found by its search
+  tool). Nothing leaves the machine for review, scheduling, or stats.
+- Import calls use `store: false`. The improver's tool loop uses
+  `store: true` so turns can be chained with `previous_response_id`; OpenAI
+  keeps those responses per its retention policy.
 - Uploaded files are **not stored** — bytes go to OpenAI in the request body,
   then the in-memory copy is garbage-collected. The note row records only
   filename + sha256 + size as a dedup identifier.

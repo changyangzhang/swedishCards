@@ -81,12 +81,13 @@ func (s *Server) handleImportGet(w http.ResponseWriter, r *http.Request) {
 // entryState pairs a parsed entry with its DB id and any post-enrichment overrides.
 type entryState struct {
 	parsed    model.ParsedEntry
+	srcIndex  int // position in the parse result this entry came from
 	entryID   int64
 	finalEng  string  // post-enrichment English (defaults to parsed.English)
 	clozeHint *string // post-enrichment cloze target
 }
 
-// maxUploadBytes caps file uploads. Gemini's inline-data limit is ~20 MB but
+// maxUploadBytes caps file uploads. OpenAI's inline-file limit is far larger but
 // for personal-deck-sized notes 8 MB is plenty and keeps the round-trip
 // snappy.
 const maxUploadBytes = 8 << 20
@@ -125,7 +126,7 @@ func readUploadedFile(r *http.Request) (data []byte, filename, mimeType string, 
 	return data, header.Filename, mimeType, nil
 }
 
-// supportedUploadMIME reports whether Gemini can ingest this file directly.
+// supportedUploadMIME reports whether the LLM can ingest this file directly.
 func supportedUploadMIME(m string) bool {
 	switch m {
 	case "image/png", "image/jpeg", "image/jpg", "image/webp", "image/heic", "image/heif", "application/pdf":
@@ -198,7 +199,7 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 		summary.NoteDate = parsed.NoteDate.Format("2006-01-02")
 	}
 
-	// When the LLM is configured AND this is a new note, let Gemini parse
+	// When the LLM is configured AND this is a new note, let the LLM parse
 	// directly. For uploaded files this is the ONLY supported path (we don't
 	// run local OCR). For text, this also unlocks free-form note parsing.
 	var entriesToInsert []model.ParsedEntry
@@ -214,7 +215,7 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			// Don't insert anything when smart-parse fails — heuristic-parsed
 			// entries from free-form notes are usually low quality. Roll back
-			// the note row so the user can re-import once Gemini is back.
+			// the note row so the user can re-import once the LLM is back.
 			summary.EnrichmentError = err.Error()
 			slog.Warn("smart parse failed; rolling back note", "err", err, "note_id", noteRes.NoteID)
 			if _, derr := s.store.DeleteNote(ctx, noteRes.NoteID); derr != nil {
@@ -233,7 +234,7 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 
 	// 1) Insert entries.
 	states := make([]entryState, 0, len(entriesToInsert))
-	for _, e := range entriesToInsert {
+	for i, e := range entriesToInsert {
 		entRes, err := s.store.InsertEntry(ctx, noteRes.NoteID, e)
 		if err != nil {
 			slog.Error("insert entry", "err", err, "swedish", e.Swedish)
@@ -246,19 +247,20 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 		}
 		states = append(states, entryState{
 			parsed:   e,
+			srcIndex: i,
 			entryID:  entRes.EntryID,
 			finalEng: e.English,
 		})
 	}
 
-	// 2) Apply Gemini-supplied enrichment + example sentences when smartParse
+	// 2) Apply LLM-supplied enrichment + example sentences when smartParse
 	//    ran. When it didn't (offline / not first import), nothing happens here.
 	var exampleStates []entryState
 	if llmParseResult != nil {
 		exampleStates = s.applySmartEnrichment(ctx, noteRes.NoteID, states, llmParseResult, summary)
 	}
 
-	// 3) Generate cards for originals + Gemini-generated example sentences,
+	// 3) Generate cards for originals + LLM-generated example sentences,
 	//    using whatever data is now considered "final" for each entry. Under
 	//    the 1-card-per-entry model, skip generation when the entry already
 	//    has ANY card (regardless of its card_type — covers legacy rows from
@@ -317,33 +319,27 @@ func (s *Server) handleReviewDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "store error", http.StatusInternalServerError)
 		return
 	}
-	data := quizData{Card: q}
-	if q == nil {
-		data.Empty = s.buildEmptyState(ctx)
-	} else {
-		data.Progress = s.buildProgress(ctx)
-	}
-	s.renderer.RenderPartial(w, "review", "card-area", data)
+	s.renderer.RenderPartial(w, "review", "card-area", s.newQuizData(ctx, q, nil))
 }
 
-// smartParse delegates parsing to Gemini for free-form lesson notes the
+// smartParse delegates parsing to the import agents for free-form lesson notes the
 // heuristic parser can't handle (tables, prose, parens, B1/B2 phrase lists).
 // Returns the structured ParseResult ready for entry insertion.
 func (s *Server) smartParse(ctx context.Context, rawText string) (*llm.ParseResult, error) {
-	parseCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	parseCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 	return s.llm.ParseAndEnrich(parseCtx, rawText)
 }
 
-// smartParseFile is the multimodal sibling of smartParse: Gemini OCRs the
+// smartParseFile is the multimodal sibling of smartParse: the extractor OCRs the
 // uploaded image / reads the PDF and produces the same ParseResult shape.
 func (s *Server) smartParseFile(ctx context.Context, data []byte, mimeType string) (*llm.ParseResult, error) {
-	parseCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	parseCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 	return s.llm.ParseAndEnrichFile(parseCtx, data, mimeType)
 }
 
-// llmEntriesAsParsed converts Gemini's parsed-and-enriched entries into the
+// llmEntriesAsParsed converts the LLM's parsed-and-enriched entries into the
 // model.ParsedEntry shape the rest of the import pipeline expects. Enrichment
 // fields (cloze hint, grammar note, typo correction) are NOT carried here —
 // they're applied separately via applySmartEnrichment after the entries get
@@ -353,7 +349,7 @@ func llmEntriesAsParsed(entries []llm.ParsedAndEnrichedEntry) []model.ParsedEntr
 	for _, e := range entries {
 		out = append(out, model.ParsedEntry{
 			Kind:       model.Kind(e.Kind),
-			Swedish:    canonicalSwedish(e.Swedish, model.Kind(e.Kind)),
+			Swedish:    parser.Canonical(e.Swedish, model.Kind(e.Kind)),
 			SwedishRaw: e.Swedish,
 			English:    e.English,
 		})
@@ -361,20 +357,7 @@ func llmEntriesAsParsed(entries []llm.ParsedAndEnrichedEntry) []model.ParsedEntr
 	return out
 }
 
-// canonicalSwedish mirrors the parser's canonicalization (lowercase, trim
-// trailing punctuation, strip "att " prefix for verbs) so smart-parsed entries
-// hash the same way heuristically-parsed ones do.
-func canonicalSwedish(s string, kind model.Kind) string {
-	out := strings.ToLower(strings.TrimSpace(s))
-	out = strings.TrimRight(out, ".!?")
-	out = strings.TrimSpace(out)
-	if kind == model.KindVerb && strings.HasPrefix(out, "att ") {
-		out = strings.TrimSpace(out[4:])
-	}
-	return out
-}
-
-// applySmartEnrichment writes Gemini-supplied enrichment fields back to the
+// applySmartEnrichment writes LLM-supplied enrichment fields back to the
 // just-inserted entries and creates example_sentence rows linked by Swedish
 // text. Returns entryStates for the new example sentences so cards get
 // generated for them in the caller's loop.
@@ -387,18 +370,17 @@ func (s *Server) applySmartEnrichment(
 ) []entryState {
 	now := time.Now().UTC()
 
-	// Build a Swedish-canonical → entryState index for cross-referencing
-	// example sentences and the LLM's per-entry enrichment data.
-	byCanonical := make(map[string]*entryState, len(states))
+	// res.Entries[i] became entriesToInsert[i]; map back to the states that
+	// were actually inserted (a failed insert leaves a gap).
+	bySrc := make(map[int]*entryState, len(states))
 	for i := range states {
-		byCanonical[strings.ToLower(strings.TrimSpace(states[i].parsed.Swedish))] = &states[i]
+		bySrc[states[i].srcIndex] = &states[i]
 	}
 
-	for _, en := range res.Entries {
-		key := strings.ToLower(strings.TrimSpace(canonicalSwedish(en.Swedish, model.Kind(en.Kind))))
-		st, ok := byCanonical[key]
+	for i, en := range res.Entries {
+		st, ok := bySrc[i]
 		if !ok {
-			continue // Gemini emitted an entry we didn't insert (rare)
+			continue // insert failed for this entry
 		}
 		if err := s.store.UpdateEntryEnrichment(ctx, store.EnrichEntryUpdate{
 			EntryID:            st.entryID,
@@ -422,8 +404,7 @@ func (s *Server) applySmartEnrichment(
 
 	out := make([]entryState, 0, len(res.ExampleSentences))
 	for _, ex := range res.ExampleSentences {
-		parentKey := strings.ToLower(strings.TrimSpace(ex.ParentSwedish))
-		parent, ok := byCanonical[parentKey]
+		parent, ok := bySrc[ex.SourceIndex]
 		if !ok {
 			continue
 		}
@@ -456,7 +437,7 @@ func (s *Server) applySmartEnrichment(
 	return out
 }
 
-// applyEnrichment sends the parsed entries to Gemini, persists per-entry
+// applyEnrichment sends the parsed entries to the LLM, persists per-entry
 // updates and any example_sentence entries, and returns entryStates for those
 // example sentences so cards can be generated for them. On any failure, the
 // note is left with enriched_at = NULL so /admin/enrich-pending can retry.
@@ -466,7 +447,7 @@ func (s *Server) applyEnrichment(
 	states []entryState,
 	summary *importSummary,
 ) ([]entryState, error) {
-	enrichCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	enrichCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 
 	parsedSlice := make([]model.ParsedEntry, len(states))
@@ -883,6 +864,7 @@ const typeInRepThreshold = 2
 
 // lastResult drives the green/red ribbon shown above the new card after a pick.
 type lastResult struct {
+	CardID     int64 // the card just graded (for "✨ Improve" from the ribbon)
 	Mode       quizMode
 	Front      string
 	Correct    string
@@ -914,10 +896,12 @@ type reviewProgress struct {
 }
 
 type quizData struct {
-	Card     *quizCard
-	Last     *lastResult
-	Empty    *emptyState
-	Progress *reviewProgress
+	Card      *quizCard
+	Last      *lastResult
+	Empty     *emptyState
+	Progress  *reviewProgress
+	AIEnabled bool   // show the ✨ Improve buttons
+	Notice    string // one-off flash above the card (e.g. after improving it)
 }
 
 // buildProgress computes the session progress shown while a card is on screen.
@@ -1065,13 +1049,19 @@ func (s *Server) handleReview(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "store error", http.StatusInternalServerError)
 		return
 	}
-	data := quizData{Card: q}
+	s.renderer.Render(w, "review", s.newQuizData(ctx, q, nil))
+}
+
+// newQuizData builds the review card-area data: q (nil = queue empty) plus
+// the result ribbon for the card just answered, if any.
+func (s *Server) newQuizData(ctx context.Context, q *quizCard, last *lastResult) quizData {
+	data := quizData{Card: q, Last: last, AIEnabled: s.llm != nil}
 	if q == nil {
 		data.Empty = s.buildEmptyState(ctx)
 	} else {
 		data.Progress = s.buildProgress(ctx)
 	}
-	s.renderer.Render(w, "review", data)
+	return data
 }
 
 // newCardRatio: of the daily review budget, what share is aimed at brand-new
@@ -1189,6 +1179,7 @@ func (s *Server) handleReviewPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	last := &lastResult{
+		CardID:     card.ID,
 		Mode:       mode,
 		Front:      frontShown,
 		Correct:    correct,
@@ -1214,13 +1205,7 @@ func (s *Server) handleReviewPost(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "store error", http.StatusInternalServerError)
 		return
 	}
-	data := quizData{Card: q, Last: last}
-	if q == nil {
-		data.Empty = s.buildEmptyState(ctx)
-	} else {
-		data.Progress = s.buildProgress(ctx)
-	}
-	s.renderer.RenderPartial(w, "review", "card-area", data)
+	s.renderer.RenderPartial(w, "review", "card-area", s.newQuizData(ctx, q, last))
 }
 
 // --- Stats ---
@@ -1378,6 +1363,7 @@ type cardEditData struct {
 	IsCloze        bool
 	ClozeAnswerStr string
 	Error          string
+	AIEnabled      bool // show the ✨ Improve with AI button
 }
 
 func (s *Server) handleCardEditGet(w http.ResponseWriter, r *http.Request) {
@@ -1401,6 +1387,7 @@ func (s *Server) handleCardEditGet(w http.ResponseWriter, r *http.Request) {
 		Card:      card,
 		EntryKind: entryKind,
 		IsCloze:   card.CardType == model.CardTypeCloze,
+		AIEnabled: s.llm != nil,
 	}
 	if card.ClozeAnswer != nil {
 		data.ClozeAnswerStr = *card.ClozeAnswer
@@ -1439,6 +1426,7 @@ func (s *Server) handleCardEditPost(w http.ResponseWriter, r *http.Request) {
 			EntryKind: kind,
 			IsCloze:   card != nil && card.CardType == model.CardTypeCloze,
 			Error:     "Could not save: " + err.Error(),
+			AIEnabled: s.llm != nil,
 		}
 		if data.Card != nil && data.Card.ClozeAnswer != nil {
 			data.ClozeAnswerStr = *data.Card.ClozeAnswer

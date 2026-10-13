@@ -54,7 +54,7 @@ func parseEntryLine(line string) (model.ParsedEntry, bool) {
 		english := rhs
 
 		kind := classifyKind(lhs)
-		swedish := canonicalSwedish(lhs, kind)
+		swedish := Canonical(lhs, kind)
 
 		return model.ParsedEntry{
 			Kind:       kind,
@@ -66,7 +66,7 @@ func parseEntryLine(line string) (model.ParsedEntry, bool) {
 
 	// Bare line, treat as untranslated sentence (or single untranslated word).
 	swedishRaw := line
-	swedish := canonicalSwedish(line, model.KindSentenceUntranslated)
+	swedish := Canonical(line, model.KindSentenceUntranslated)
 	return model.ParsedEntry{
 		Kind:       model.KindSentenceUntranslated,
 		Swedish:    swedish,
@@ -99,11 +99,12 @@ func classifyKind(lhs string) model.Kind {
 	return model.KindPhrase
 }
 
-// canonicalSwedish returns the form used for hashing/dedup.
+// Canonical returns the form used for hashing/dedup (shared with the LLM
+// import path so both hash the same way).
 // - lowercased
 // - trailing punctuation .!? trimmed
 // - "att " prefix stripped for verbs
-func canonicalSwedish(s string, kind model.Kind) string {
+func Canonical(s string, kind model.Kind) string {
 	out := strings.ToLower(strings.TrimSpace(s))
 	out = strings.TrimRight(out, ".!?")
 	out = strings.TrimSpace(out)

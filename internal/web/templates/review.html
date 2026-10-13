@@ -9,6 +9,7 @@
     document.addEventListener('keydown', function (e) {
         const tag = e.target.tagName;
         if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+        if (e.target.closest && e.target.closest('.improve-panel')) return;
         const area = document.getElementById('card-area');
         if (!area) return;
         if (['1', '2', '3', '4'].includes(e.key)) {
@@ -79,8 +80,11 @@
                     aria-label="Speak">🔊</button>
             {{if not .Last.WasCorrect}}<span class="ribbon-pick">you picked: <em>{{.Last.Chosen}}</em></span>{{end}}
         {{end}}
+        {{if $.AIEnabled}}<span class="ribbon-improve">{{template "improve-button" (improveArgs .Last.CardID "last")}}</span>{{end}}
     </div>
+    <div id="improve-slot-last"></div>
     {{end}}
+    {{if .Notice}}<p class="review-notice">{{.Notice}}</p>{{end}}
 
     {{if .Card}}
     {{with .Progress}}
@@ -143,7 +147,9 @@
                 hx-confirm="Delete this card and its entry from your deck? Any AI-generated example sentences for it will also be removed.">
             🗑 Delete this card
         </button>
+        {{if .AIEnabled}}{{template "improve-button" (improveArgs .Card.ID "review")}}{{end}}
     </div>
+    <div id="improve-slot-review"></div>
     {{else}}
     <div class="done">
         {{with .Empty}}
