@@ -1381,3 +1381,32 @@ func parseSQLiteTime(s string) (time.Time, error) {
 	}
 	return time.Time{}, fmt.Errorf("unrecognized time format: %q", s)
 }
+
+// ListVocab returns up to limit word/phrase/verb entries with an English
+// translation, weakest first (most lapses, then fewest repetitions; ties are
+// shuffled) so the words the learner struggles with come up most. Used to
+// pick the practice vocabulary for the question answerer.
+func (s *Store) ListVocab(ctx context.Context, limit int) ([]EntryRow, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT e.id, e.note_id, e.kind, e.swedish, e.swedish_raw, e.english,
+		       e.suggested_cloze_word, e.grammar_note, e.typo_correction
+		FROM entries e
+		LEFT JOIN cards c ON c.entry_id = e.id
+		WHERE e.kind IN ('word', 'phrase', 'verb') AND COALESCE(e.english, '') != ''
+		GROUP BY e.id
+		ORDER BY COALESCE(MAX(c.lapses), 0) DESC, COALESCE(MIN(c.repetitions), 0) ASC, RANDOM()
+		LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list vocab: %w", err)
+	}
+	defer rows.Close()
+	var out []EntryRow
+	for rows.Next() {
+		e, err := scanEntryRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}

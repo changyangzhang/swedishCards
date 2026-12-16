@@ -26,6 +26,8 @@ func (s *Server) Router() http.Handler {
 		r.Get("/", s.handleHome)
 		r.Get("/import", s.handleImportGet)
 		r.Post("/import", s.handleImportPost)
+		r.Get("/answers", s.handleAnswersGet)
+		r.Post("/answers", s.handleAnswersPost)
 		r.Get("/cards", s.handleCardsList)
 
 		r.Handle("/static/*", http.StripPrefix("/static/", http.FileServer(http.FS(StaticFS()))))

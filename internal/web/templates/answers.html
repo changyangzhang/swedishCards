@@ -1,0 +1,49 @@
+{{define "title"}}Answers — Swedish Cards{{end}}
+{{define "content"}}
+<h1>Practice Answers</h1>
+<p class="hint">Paste questions (one per line). You get B1-level spoken answers that reuse as many of your own words as possible — the ones you know least come first.</p>
+
+{{if .LLMOff}}
+<p class="hint warning">AI is disabled — set <code>OPENAI_API_KEY</code> to use this page.</p>
+{{end}}
+{{if .Error}}<p class="hint warning">{{.Error}}</p>{{end}}
+
+<form method="post" action="/answers" class="import-form">
+    <textarea name="questions" rows="8" placeholder="Vad gör du på fritiden?&#10;Berätta om din arbetsdag.">{{.Raw}}</textarea>
+    <button type="submit" class="btn primary import-submit">
+        <span class="import-btn-idle">Generate answers</span>
+        <span class="import-btn-busy"><span class="spinner"></span> Writing answers… (15–60 s)</span>
+    </button>
+</form>
+
+{{if .Answers}}
+<div class="summary">
+    Used <strong>{{.UsedCount}}</strong> of <strong>{{.PoolSize}}</strong> words from your deck.
+</div>
+{{range .Answers}}
+<section class="answer">
+    <h3 class="answer-q">{{.Question}}</h3>
+    <p class="answer-sv">{{.Swedish}}</p>
+    <details><summary class="muted">English</summary><p class="muted">{{.English}}</p></details>
+    {{if .Used}}
+    <div class="improve-dupes">
+        <span class="muted">Your words:</span>
+        {{range .Used}}<span class="improve-dupe" title="{{.English}}">{{.Swedish}}</span>{{end}}
+    </div>
+    {{end}}
+</section>
+{{end}}
+{{end}}
+
+<script>
+    (function () {
+        const form = document.querySelector('.import-form');
+        if (!form) return;
+        form.addEventListener('submit', function () {
+            form.classList.add('is-importing');
+            const btn = form.querySelector('button[type="submit"]');
+            if (btn) setTimeout(function () { btn.disabled = true; }, 0);
+        });
+    })();
+</script>
+{{end}}

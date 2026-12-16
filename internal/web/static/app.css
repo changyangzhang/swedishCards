@@ -819,3 +819,8 @@ table.cards .col-check input[type="checkbox"] {
 .improve-dupes { margin-top: 0.75rem; font-size: 0.9rem; display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
 .improve-dupe { padding: 0.1rem 0.5rem; border: 1px solid var(--border); border-radius: 999px; }
 .review-notice { text-align: center; color: var(--muted); margin: 0.5rem 0 0; }
+
+/* ---- Practice answers ---- */
+.answer { margin: 1.25rem 0; padding-top: 1rem; border-top: 1px solid var(--border); }
+.answer-q { margin: 0 0 0.4rem; }
+.answer-sv { font-size: 1.1rem; margin: 0 0 0.4rem; }
