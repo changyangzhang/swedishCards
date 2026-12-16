@@ -14,7 +14,7 @@ import (
 //
 //	OPENAI_API_KEY=sk-... go test ./internal/llm -run Live -v
 //
-// Optionally set OPENAI_MODEL (defaults to gpt-5-mini).
+// Optionally set OPENAI_MODEL (defaults to gpt-5.4-mini).
 func TestIntegration_ParseAndEnrich_Live(t *testing.T) {
 	key := os.Getenv("OPENAI_API_KEY")
 	if key == "" {
@@ -22,7 +22,7 @@ func TestIntegration_ParseAndEnrich_Live(t *testing.T) {
 	}
 	model := os.Getenv("OPENAI_MODEL")
 	if model == "" {
-		model = "gpt-5-mini"
+		model = "gpt-5.4-mini"
 	}
 
 	c, err := NewClient(context.Background(), key, model, Options{})
@@ -98,7 +98,7 @@ func TestIntegration_Improve_Live(t *testing.T) {
 	}
 	model := os.Getenv("OPENAI_MODEL")
 	if model == "" {
-		model = "gpt-5-mini"
+		model = "gpt-5.4-mini"
 	}
 	c, err := NewClient(context.Background(), key, model, Options{})
 	if err != nil {

@@ -193,7 +193,7 @@ re-run `docker compose up -d`.
 | Var | Default | Purpose |
 |---|---|---|
 | `OPENAI_API_KEY` | _empty_ | Enables AI parsing/enrichment. App works without it (paste-only, heuristic parser); file uploads require it. |
-| `OPENAI_MODEL` | `gpt-5-mini` | Model override (e.g. `gpt-5-nano` for lower cost). |
+| `OPENAI_MODEL` | `gpt-5.4-mini` | Model override (e.g. `gpt-5-nano` for lower cost). |
 | `NEW_PER_DAY` | `10` | **Seed only** — first-run default for the daily review target (new + due combined). After that `/settings` (DB-persisted) wins. |
 | `REVERSE_CARDS` | `false` | Also create English→Swedish cards for word/phrase/verb entries (roughly doubles vocab cards). |
 | `BASIC_USER`, `BASIC_PASS` | _empty_ | HTTP Basic Auth. Both empty = disabled (fine for localhost; **set both before exposing publicly**). |

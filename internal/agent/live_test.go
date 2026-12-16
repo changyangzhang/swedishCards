@@ -21,7 +21,7 @@ func TestLive_ToolRoundTrip(t *testing.T) {
 	}
 	model := os.Getenv("OPENAI_MODEL")
 	if model == "" {
-		model = "gpt-5-mini"
+		model = "gpt-5.4-mini"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()

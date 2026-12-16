@@ -22,7 +22,7 @@ func Load() Config {
 		DBPath:       envOr("DB_PATH", "swedish.db"),
 		HTTPAddr:     envOr("HTTP_ADDR", ":8080"),
 		OpenAIAPIKey: os.Getenv("OPENAI_API_KEY"),
-		OpenAIModel:  envOr("OPENAI_MODEL", "gpt-5-mini"),
+		OpenAIModel:  envOr("OPENAI_MODEL", "gpt-5.4-mini"),
 		NewPerDay:    envInt("NEW_PER_DAY", 10),
 		ReverseCards: envBool("REVERSE_CARDS", false),
 		BasicUser:    os.Getenv("BASIC_USER"),
