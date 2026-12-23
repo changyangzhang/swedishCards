@@ -69,12 +69,23 @@ func cardHash(cardType model.CardType, front, back string) string {
 	return hashStr(string(cardType), front, back)
 }
 
+// dbtx is satisfied by *sql.DB and *sql.Tx, so the insert helpers can run
+// standalone or as part of a transaction.
+type dbtx interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 type InsertNoteResult struct {
 	NoteID   int64
 	Inserted bool
 }
 
 func (s *Store) InsertNote(ctx context.Context, rawText string, noteDate *time.Time) (InsertNoteResult, error) {
+	return insertNote(ctx, s.db, rawText, noteDate)
+}
+
+func insertNote(ctx context.Context, q dbtx, rawText string, noteDate *time.Time) (InsertNoteResult, error) {
 	h := normalizedNoteHash(rawText)
 	var dateStr *string
 	if noteDate != nil {
@@ -82,7 +93,7 @@ func (s *Store) InsertNote(ctx context.Context, rawText string, noteDate *time.T
 		dateStr = &v
 	}
 
-	res, err := s.db.ExecContext(ctx,
+	res, err := q.ExecContext(ctx,
 		`INSERT INTO notes (raw_text, note_date, hash) VALUES (?, ?, ?) ON CONFLICT(hash) DO NOTHING`,
 		rawText, dateStr, h)
 	if err != nil {
@@ -94,7 +105,7 @@ func (s *Store) InsertNote(ctx context.Context, rawText string, noteDate *time.T
 		return InsertNoteResult{NoteID: id, Inserted: true}, nil
 	}
 	var id int64
-	if err := s.db.QueryRowContext(ctx, `SELECT id FROM notes WHERE hash = ?`, h).Scan(&id); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT id FROM notes WHERE hash = ?`, h).Scan(&id); err != nil {
 		return InsertNoteResult{}, fmt.Errorf("lookup existing note: %w", err)
 	}
 	return InsertNoteResult{NoteID: id, Inserted: false}, nil
@@ -106,6 +117,10 @@ type InsertEntryResult struct {
 }
 
 func (s *Store) InsertEntry(ctx context.Context, noteID int64, e model.ParsedEntry) (InsertEntryResult, error) {
+	return insertEntry(ctx, s.db, noteID, e)
+}
+
+func insertEntry(ctx context.Context, q dbtx, noteID int64, e model.ParsedEntry) (InsertEntryResult, error) {
 	h := entryHash(e.Kind, e.Swedish, e.English)
 	var englishCol any
 	if e.English == "" {
@@ -114,7 +129,7 @@ func (s *Store) InsertEntry(ctx context.Context, noteID int64, e model.ParsedEnt
 		englishCol = e.English
 	}
 
-	res, err := s.db.ExecContext(ctx,
+	res, err := q.ExecContext(ctx,
 		`INSERT INTO entries (note_id, kind, swedish, swedish_raw, english, hash)
 		 VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(hash) DO NOTHING`,
 		noteID, string(e.Kind), e.Swedish, e.SwedishRaw, englishCol, h)
@@ -127,7 +142,7 @@ func (s *Store) InsertEntry(ctx context.Context, noteID int64, e model.ParsedEnt
 		return InsertEntryResult{EntryID: id, Inserted: true}, nil
 	}
 	var id int64
-	if err := s.db.QueryRowContext(ctx, `SELECT id FROM entries WHERE hash = ?`, h).Scan(&id); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT id FROM entries WHERE hash = ?`, h).Scan(&id); err != nil {
 		return InsertEntryResult{}, fmt.Errorf("lookup existing entry: %w", err)
 	}
 	return InsertEntryResult{EntryID: id, Inserted: false}, nil
@@ -139,8 +154,12 @@ type InsertCardResult struct {
 }
 
 func (s *Store) InsertCard(ctx context.Context, entryID int64, cardType model.CardType, front, back string, clozeAnswer *string) (InsertCardResult, error) {
+	return insertCard(ctx, s.db, entryID, cardType, front, back, clozeAnswer)
+}
+
+func insertCard(ctx context.Context, q dbtx, entryID int64, cardType model.CardType, front, back string, clozeAnswer *string) (InsertCardResult, error) {
 	h := cardHash(cardType, front, back)
-	res, err := s.db.ExecContext(ctx,
+	res, err := q.ExecContext(ctx,
 		`INSERT INTO cards (entry_id, card_type, front, back, cloze_answer, hash)
 		 VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(hash) DO NOTHING`,
 		entryID, string(cardType), front, back, clozeAnswer, h)
@@ -153,10 +172,83 @@ func (s *Store) InsertCard(ctx context.Context, entryID int64, cardType model.Ca
 		return InsertCardResult{CardID: id, Inserted: true}, nil
 	}
 	var id int64
-	if err := s.db.QueryRowContext(ctx, `SELECT id FROM cards WHERE hash = ?`, h).Scan(&id); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT id FROM cards WHERE hash = ?`, h).Scan(&id); err != nil {
 		return InsertCardResult{}, fmt.Errorf("lookup existing card: %w", err)
 	}
 	return InsertCardResult{CardID: id, Inserted: false}, nil
+}
+
+// NewCard is a complete, already-validated card to add to the deck.
+type NewCard struct {
+	NoteText    string // source note recorded for the entry
+	Entry       model.ParsedEntry
+	CardType    model.CardType
+	Front       string
+	Back        string
+	ClozeAnswer *string
+	GrammarNote *string
+	Example     *ExampleSentence
+}
+
+// CreateCard adds a card with its note, entry and example sentence in one
+// transaction. When the deck already has a card for the same Swedish (or with
+// the same text) nothing is written and that card is returned with
+// Inserted=false.
+func (s *Store) CreateCard(ctx context.Context, nc NewCard) (InsertCardResult, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return InsertCardResult{}, fmt.Errorf("begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Writing first takes SQLite's write lock, so a concurrent create can't
+	// slip in between the duplicate check and the inserts.
+	note, err := insertNote(ctx, tx, nc.NoteText, nil)
+	if err != nil {
+		return InsertCardResult{}, err
+	}
+	var existing int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT c.id FROM cards c JOIN entries e ON e.id = c.entry_id
+		WHERE e.swedish = ? AND e.kind != 'example_sentence'
+		ORDER BY c.id LIMIT 1`, nc.Entry.Swedish).Scan(&existing)
+	if err == nil {
+		return InsertCardResult{CardID: existing}, nil
+	}
+	if err != sql.ErrNoRows {
+		return InsertCardResult{}, fmt.Errorf("find duplicate: %w", err)
+	}
+
+	entry, err := insertEntry(ctx, tx, note.NoteID, nc.Entry)
+	if err != nil {
+		return InsertCardResult{}, err
+	}
+	card, err := insertCard(ctx, tx, entry.EntryID, nc.CardType, nc.Front, nc.Back, nc.ClozeAnswer)
+	if err != nil || !card.Inserted {
+		return card, err
+	}
+	now := time.Now().UTC()
+	if err := updateEntryEnrichment(ctx, tx, EnrichEntryUpdate{
+		EntryID:            entry.EntryID,
+		SuggestedClozeWord: nc.ClozeAnswer,
+		GrammarNote:        nc.GrammarNote,
+		EnrichedAt:         now,
+	}); err != nil {
+		return InsertCardResult{}, err
+	}
+	if ex := nc.Example; ex != nil {
+		if _, _, err := insertExampleSentence(ctx, tx, note.NoteID, entry.EntryID, ex.Swedish, ex.English, ex.TargetWord, now); err != nil {
+			return InsertCardResult{}, err
+		}
+	}
+	// Without this, /admin/enrich-pending would overwrite the supplied content.
+	if err := markNoteEnriched(ctx, tx, note.NoteID, now); err != nil {
+		return InsertCardResult{}, fmt.Errorf("mark note enriched: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return InsertCardResult{}, fmt.Errorf("commit: %w", err)
+	}
+	return card, nil
 }
 
 type CardListRow struct {
@@ -202,11 +294,36 @@ func (s *Store) ListCards(ctx context.Context, limit, offset int, sortKey, dir s
 	if strings.EqualFold(dir, "asc") {
 		order = "ASC"
 	}
-	q := fmt.Sprintf(`
+	return s.queryCardRows(ctx, fmt.Sprintf(`ORDER BY %s %s, c.id DESC LIMIT ? OFFSET ?`, col, order), limit, offset)
+}
+
+// SearchCards finds cards whose Swedish or English contains q,
+// case-insensitively, shortest Swedish first. The entry's canonical Swedish is
+// matched too because it is already lowercased (SQLite lower() is ASCII-only).
+func (s *Store) SearchCards(ctx context.Context, q string, limit int) ([]CardListRow, error) {
+	if strings.TrimSpace(q) == "" {
+		return nil, nil
+	}
+	like := likePattern(q)
+	return s.queryCardRows(ctx, `
+		WHERE e.swedish LIKE ? ESCAPE '\'
+		   OR lower(c.front) LIKE ? ESCAPE '\'
+		   OR lower(c.back) LIKE ? ESCAPE '\'
+		ORDER BY length(c.front) ASC, c.id ASC LIMIT ?`, like, like, like, limit)
+}
+
+// likePattern builds a lowercased "contains" LIKE pattern (use with
+// ESCAPE '\').
+func likePattern(q string) string {
+	esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.ToLower(strings.TrimSpace(q)))
+	return "%" + esc + "%"
+}
+
+// queryCardRows runs the card list query with the given trailing clauses.
+func (s *Store) queryCardRows(ctx context.Context, clauses string, args ...any) ([]CardListRow, error) {
+	rows, err := s.db.QueryContext(ctx, `
 		SELECT c.id, c.card_type, c.front, c.back, e.swedish_raw, e.kind, c.due_at, c.last_reviewed, c.repetitions
-		FROM cards c JOIN entries e ON e.id = c.entry_id
-		ORDER BY %s %s, c.id DESC LIMIT ? OFFSET ?`, col, order)
-	rows, err := s.db.QueryContext(ctx, q, limit, offset)
+		FROM cards c JOIN entries e ON e.id = c.entry_id `+clauses, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -326,8 +443,7 @@ func (s *Store) SearchEntries(ctx context.Context, q string, excludeID int64, li
 	if q == "" {
 		return nil, nil
 	}
-	esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.ToLower(q))
-	like := "%" + esc + "%"
+	like := likePattern(q)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+entryRowCols+` FROM entries
 		WHERE kind != 'example_sentence' AND id != ?
@@ -403,11 +519,15 @@ type EnrichEntryUpdate struct {
 // English is overwritten only when non-empty (so we don't clobber user-provided
 // translations with an empty string).
 func (s *Store) UpdateEntryEnrichment(ctx context.Context, u EnrichEntryUpdate) error {
+	return updateEntryEnrichment(ctx, s.db, u)
+}
+
+func updateEntryEnrichment(ctx context.Context, q dbtx, u EnrichEntryUpdate) error {
 	var englishArg any
 	if u.English != "" {
 		englishArg = u.English
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := q.ExecContext(ctx, `
 		UPDATE entries
 		   SET english = COALESCE(?, english),
 		       suggested_cloze_word = ?,
@@ -452,9 +572,19 @@ func (s *Store) InsertExampleSentence(
 	swedish, english, targetWord string,
 	enrichedAt time.Time,
 ) (int64, bool, error) {
+	return insertExampleSentence(ctx, s.db, noteID, sourceEntryID, swedish, english, targetWord, enrichedAt)
+}
+
+func insertExampleSentence(
+	ctx context.Context,
+	q dbtx,
+	noteID, sourceEntryID int64,
+	swedish, english, targetWord string,
+	enrichedAt time.Time,
+) (int64, bool, error) {
 	swedishCanon := parser.Canonical(swedish, model.KindExampleSentence)
 	h := exampleEntryHash(model.KindExampleSentence, swedishCanon, sourceEntryID)
-	res, err := s.db.ExecContext(ctx, `
+	res, err := q.ExecContext(ctx, `
 		INSERT INTO entries (note_id, source_entry_id, kind, swedish, swedish_raw, english, suggested_cloze_word, hash, enriched_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(hash) DO NOTHING`,
 		noteID, sourceEntryID, string(model.KindExampleSentence),
@@ -470,7 +600,7 @@ func (s *Store) InsertExampleSentence(
 		return id, true, nil
 	}
 	var id int64
-	if err := s.db.QueryRowContext(ctx, `SELECT id FROM entries WHERE hash = ?`, h).Scan(&id); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT id FROM entries WHERE hash = ?`, h).Scan(&id); err != nil {
 		return 0, false, err
 	}
 	return id, false, nil
@@ -478,7 +608,11 @@ func (s *Store) InsertExampleSentence(
 
 // MarkNoteEnriched stamps a note as having been processed by Gemini.
 func (s *Store) MarkNoteEnriched(ctx context.Context, noteID int64, at time.Time) error {
-	_, err := s.db.ExecContext(ctx,
+	return markNoteEnriched(ctx, s.db, noteID, at)
+}
+
+func markNoteEnriched(ctx context.Context, q dbtx, noteID int64, at time.Time) error {
+	_, err := q.ExecContext(ctx,
 		`UPDATE notes SET enriched_at = ? WHERE id = ?`,
 		at.UTC().Format("2006-01-02 15:04:05"), noteID)
 	return err

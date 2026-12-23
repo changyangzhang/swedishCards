@@ -16,4 +16,5 @@ services:
       REVERSE_CARDS: ${REVERSE_CARDS:-false}
       BASIC_USER: ${BASIC_USER:-}
       BASIC_PASS: ${BASIC_PASS:-}
+      MCP_TOKEN: ${MCP_TOKEN:-}
     restart: unless-stopped

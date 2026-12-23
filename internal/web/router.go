@@ -5,6 +5,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+
+	"swedishCards/internal/mcpserver"
 )
 
 func (s *Server) Router() http.Handler {
@@ -16,6 +18,12 @@ func (s *Server) Router() http.Handler {
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+
+	// MCP endpoint for AI agents. It has its own token, and unlike the web UI
+	// it is not served at all when no token is configured.
+	if s.cfg.MCPToken != "" {
+		r.With(bearerAuth(s.cfg.MCPToken)).Handle("/mcp", mcpserver.Handler(s.store))
+	}
 
 	// Everything below this point requires basic auth when BASIC_USER/
 	// BASIC_PASS are set (no-op otherwise, so local dev is unchanged).

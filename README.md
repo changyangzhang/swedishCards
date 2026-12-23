@@ -197,9 +197,32 @@ re-run `docker compose up -d`.
 | `NEW_PER_DAY` | `10` | **Seed only** — first-run default for the daily review target (new + due combined). After that `/settings` (DB-persisted) wins. |
 | `REVERSE_CARDS` | `false` | Also create English→Swedish cards for word/phrase/verb entries (roughly doubles vocab cards). |
 | `BASIC_USER`, `BASIC_PASS` | _empty_ | HTTP Basic Auth. Both empty = disabled (fine for localhost; **set both before exposing publicly**). |
+| `MCP_TOKEN` | _empty_ | Bearer token for the MCP endpoint at `/mcp`. Empty = endpoint not served. |
 | `DB_PATH` | `swedish.db` | SQLite file path. Compose mounts a volume at `/data`. |
 | `HTTP_ADDR` | `:8080` | Listen address. |
 | `HTTP_PORT` | `8080` | Host port (compose only). |
+
+## Connect an AI agent (MCP)
+
+Set `MCP_TOKEN` and the app serves an MCP endpoint at `/mcp` (Streamable HTTP,
+`Authorization: Bearer <token>`). Agents can search, list and read cards and
+create new ones; they cannot edit, delete or review. Creating a card makes no
+OpenAI call: the agent supplies the translation, grammar note and example. If
+the Swedish is already in the deck, the existing card is returned unchanged.
+
+```bash
+openssl rand -hex 32                 # generate a token
+flyctl secrets set MCP_TOKEN=...     # or put it in .env for local use
+```
+
+In an agent that builds connectors from chat, such as Meta's Muse, ask:
+
+> Create a custom connector named Swedish Cards for the remote MCP server at
+> https://YOUR-APP.fly.dev/mcp. It uses Streamable HTTP, with my API token in
+> an Authorization: Bearer header.
+
+Enter the token only in the agent's credential prompt, never in the chat. To
+revoke access, change or unset `MCP_TOKEN`.
 
 ## Deploy to Fly.io
 
@@ -228,12 +251,13 @@ your OpenAI credit.
 │   ├── config/                # env-var loading
 │   ├── agent/                 # generic agent runner on the Responses API
 │   ├── llm/                   # AI workflows: import, enrich, card improver
+│   ├── mcpserver/             # MCP tools: search, list, get, create cards
 │   ├── model/                 # Kind / CardType enums + shared types
 │   ├── parser/                # heuristic parser + Swedish stop-words
 │   ├── srs/                   # SM-2 math + tests
 │   ├── store/                 # SQLite: schema, queries, review queue
 │   └── web/
-│       ├── auth.go            # HTTP basic auth middleware
+│       ├── auth.go            # basic auth (web UI) + bearer auth (/mcp)
 │       ├── handlers.go        # HTTP handlers
 │       ├── quiz.go            # cloze rotation, choice building, grading
 │       ├── router.go          # chi routes
@@ -250,6 +274,8 @@ your OpenAI credit.
 - OpenAI is called only at import time and when you press **✨ Improve**
   (which sends that card plus matching deck entries found by its search
   tool). Nothing leaves the machine for review, scheduling, or stats.
+- If you set `MCP_TOKEN`, cards an agent reads through `/mcp` are sent to that
+  agent's provider (e.g. Meta for Muse).
 - Import calls use `store: false`. The improver's tool loop uses
   `store: true` so turns can be chained with `previous_response_id`; OpenAI
   keeps those responses per its retention policy.

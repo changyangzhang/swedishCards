@@ -15,6 +15,7 @@ type Config struct {
 	ReverseCards bool
 	BasicUser    string // HTTP basic auth username (empty = auth disabled)
 	BasicPass    string // HTTP basic auth password
+	MCPToken     string // bearer token for /mcp (empty = endpoint not served)
 }
 
 func Load() Config {
@@ -27,6 +28,7 @@ func Load() Config {
 		ReverseCards: envBool("REVERSE_CARDS", false),
 		BasicUser:    os.Getenv("BASIC_USER"),
 		BasicPass:    os.Getenv("BASIC_PASS"),
+		MCPToken:     strings.TrimSpace(os.Getenv("MCP_TOKEN")),
 	}
 }
 
